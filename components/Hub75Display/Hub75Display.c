@@ -177,15 +177,17 @@ typedef struct frameStruct {
 } frameStruct;
 
 // Get a pixel from the image at pix, assuming the image is a matrixWidth x
-// matrixHeight 8R8G8B8A image. Returns it as an uint32 with the lower 24
-// bits containing the RGB values.
+// matrixHeight 8R8G8B8A image. The Waveshare RGB-Matrix-P2.5-64x32 panel used
+// by this project has its green and blue channels reversed relative to the
+// original driver mapping, so convert incoming RGB to the panel's RBG order.
+// Returns an uint32 with the lower 24 bits containing the panel RGB signals.
 static uint32_t
 getpixel(const uint8_t* pix, int x, int y)
 {
     int idx  = (y * matrixWidth * 4) + (x * 4);
     return ((uint32_t)valToPwm(pix[idx]) << 16) |
-           ((uint32_t)valToPwm(pix[idx + 1]) << 8) |
-           ((uint32_t)valToPwm(pix[idx + 2]) << 0);
+           ((uint32_t)valToPwm(pix[idx + 2]) << 8) |
+           ((uint32_t)valToPwm(pix[idx + 1]) << 0);
 }
 
 int brightness = 16; // Change to set the global brightness of the display,
