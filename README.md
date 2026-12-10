@@ -45,6 +45,25 @@ Then navigate to http://*device-ip*/, verify OTA URL listed, and click "Update F
 Currently it assumes you're running the OTA update from the same machine as the
 gateway endpoint, otherwise you'll need to change the IP in the firmware URL.
 
+## PixelGW discovery and managed OTA
+
+Current firmware discovers `_pixelgw._tcp.local` on each connection attempt.
+A development service is preferred when present; otherwise the device selects
+production, then falls back to the legacy endpoint and port stored in NVS.
+Server IP changes therefore do not require regenerating or flashing NVS.
+
+The 4 MB partition layout contains two 1.5 MB application slots. Existing
+devices must receive one full USB flash so the bootloader and partition table
+support safe A/B updates:
+
+    $ ./build.sh build
+    $ ./build.sh flash
+
+Do not erase flash or run `flash_nvs` during this migration. The NVS offset
+is unchanged, so Wi-Fi credentials and the registered device UUID remain
+intact. After migration, upload `build/PixelClient.bin` on PixelGW's
+Firmwares page and trigger the update from the connected device's settings.
+
 # FAQ
 - What hardware does this need?
 
@@ -70,5 +89,3 @@ gateway endpoint, otherwise you'll need to change the IP in the firmware URL.
 - Integrate firmware management into the server.
 - Web interface to bootstrap / modify configuration
 - More device support (including pre-canned config for Tidbyt 1 devices)
-
-

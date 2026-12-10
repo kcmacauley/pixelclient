@@ -16,6 +16,8 @@ struct QueueEntry {
 };
 
 static QueueHandle_t imageQueue;
+static SemaphoreHandle_t animationMutex;
+static const uint8_t blackFrame[64 * 32 * 4] = {};
 
 static void
 animationTask(void*)
@@ -29,6 +31,9 @@ animationTask(void*)
         bool qr = xQueueReceive(imageQueue, &next, delay);
         if (qr) {
             image.reset(next.image);
+            if (!image) {
+                hub75DisplayDraw(blackFrame);
+            }
             // Tell the calling task we've released the old buffer
             xTaskNotifyGive(next.callingTask);
         }
@@ -47,11 +52,14 @@ animationTask(void*)
 void animationSetup()
 {
     imageQueue = xQueueCreate(1, sizeof(QueueEntry));
+    animationMutex = xSemaphoreCreateMutex();
+    assert(imageQueue && animationMutex);
     xTaskCreate(animationTask, "animationTask", 4096, nullptr, 10, nullptr);
 }
 
 void animationStart(std::unique_ptr<Image>&& image)
 {
+    xSemaphoreTake(animationMutex, portMAX_DELAY);
     // Setup so the animation thread can send a direct to task notification 
     // back to us once it's released any buffers from the previously running
     // animation. This way we can try to maximize the amount of free RAM for
@@ -66,4 +74,5 @@ void animationStart(std::unique_ptr<Image>&& image)
         image.release();
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
+    xSemaphoreGive(animationMutex);
 }

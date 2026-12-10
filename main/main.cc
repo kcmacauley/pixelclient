@@ -6,17 +6,22 @@
 #include "driver/gpio.h"
 #include "rom/gpio.h"
 #include "nvs_flash.h"
+#include "cJSON.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_websocket_client.h"
 #include "esp_app_desc.h"
+#include "esp_https_ota.h"
+#include "esp_ota_ops.h"
+#include "freertos/event_groups.h"
 
 #include <NetManager.h>
 #include <HttpServer.h>
 
 #include <Animation.h>
+#include "GatewayDiscovery.h"
 #include "Config.h"
 #include "RootPage.h"
 #include "Display.h"
@@ -36,6 +41,23 @@ const gpio_num_t LED_BUILTIN = GPIO_NUM_12;
 
 std::unique_ptr<NetManager> netMgr;
 std::unique_ptr<httpd::Server> httpServer;
+EventGroupHandle_t wsEvents;
+constexpr EventBits_t WS_DISCONNECTED = BIT0;
+constexpr TickType_t SCREEN_TIMEOUT = pdMS_TO_TICKS(2 * 60 * 1000);
+TaskHandle_t screenTimeoutTaskHandle;
+
+void screenTimeoutTask(void*)
+{
+    for (;;) {
+        if (ulTaskNotifyTake(pdTRUE, SCREEN_TIMEOUT) == 0) {
+            ESP_LOGI(TAG, "No image update for two minutes; blanking display");
+            animationStart(nullptr);
+            // Stay blank without repeatedly redrawing. The next valid image
+            // wakes us and starts a fresh two-minute interval.
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
+    }
+}
 
 // Simple fixed allocation buffer with a used size we can append chunks to as
 // they come in from the network.
@@ -72,6 +94,7 @@ class ImageBuffer {
 
 struct user_ctx {
     ImageBuffer buffer;
+    Gateway gateway;
     uint32_t delay = 10000;
     bool valid{true};
 
@@ -81,6 +104,69 @@ struct user_ctx {
     }
 };
 
+struct OTARequest {
+    std::string url;
+};
+
+void otaTask(void* arg)
+{
+    std::unique_ptr<OTARequest> request(static_cast<OTARequest*>(arg));
+    ESP_LOGI(TAG, "Starting OTA from %s", request->url.c_str());
+
+    esp_http_client_config_t httpConfig = {};
+    httpConfig.url = request->url.c_str();
+    httpConfig.timeout_ms = 15000;
+    httpConfig.keep_alive_enable = true;
+    esp_https_ota_config_t otaConfig = {};
+    otaConfig.http_config = &httpConfig;
+
+    esp_err_t rv = esp_https_ota(&otaConfig);
+    if (rv == ESP_OK) {
+        ESP_LOGI(TAG, "OTA complete; restarting");
+        esp_restart();
+    }
+    ESP_LOGE(TAG, "OTA failed: %s", esp_err_to_name(rv));
+    vTaskDelete(nullptr);
+}
+
+void handleControlMessage(esp_websocket_event_data_t* data, user_ctx* ctx)
+{
+    if (!data->fin || data->payload_offset != 0 || data->data_len == 0) {
+        ESP_LOGW(TAG, "Ignoring fragmented or empty control message");
+        return;
+    }
+
+    cJSON* message = cJSON_ParseWithLength(data->data_ptr, data->data_len);
+    if (!message) {
+        ESP_LOGW(TAG, "Ignoring malformed control message");
+        return;
+    }
+    cJSON* cmd = cJSON_GetObjectItemCaseSensitive(message, "cmd");
+    cJSON* path = cJSON_GetObjectItemCaseSensitive(message, "path");
+    bool valid = cJSON_IsString(cmd) && strcmp(cmd->valuestring, "ota") == 0 &&
+                 cJSON_IsString(path) &&
+                 strncmp(path->valuestring, "/firmware/", 10) == 0 &&
+                 strstr(path->valuestring, "://") == nullptr;
+    if (!valid) {
+        ESP_LOGW(TAG, "Ignoring unknown or invalid control command");
+        cJSON_Delete(message);
+        return;
+    }
+
+    const char ack[] = "{\"ack\":\"ota\"}";
+    esp_websocket_client_send_text(data->client, ack, strlen(ack), pdMS_TO_TICKS(5000));
+
+    auto request = std::make_unique<OTARequest>();
+    request->url = "http://" + ctx->gateway.host + ":" +
+                   std::to_string(ctx->gateway.port) + path->valuestring;
+    cJSON_Delete(message);
+    OTARequest* raw = request.release();
+    if (xTaskCreate(otaTask, "pixel-ota", 8192, raw, 5, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "Unable to create OTA task");
+        delete raw;
+    }
+}
+
 void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* eventData)
 {
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t*)eventData;
@@ -89,11 +175,12 @@ void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* ev
     switch (eventId) {
         case WEBSOCKET_EVENT_CONNECTED: {
             ESP_LOGI(TAG, "Websocket connected");
+            xEventGroupClearBits(wsEvents, WS_DISCONNECTED);
 
             // Send device info to server
             const esp_app_desc_t* app = esp_app_get_description();
-            char sha_hex[17] = {0};
-            for (int i = 0; i < 8; i++) {
+            char sha_hex[65] = {0};
+            for (int i = 0; i < 32; i++) {
                 sprintf(sha_hex + i*2, "%02x", app->app_elf_sha256[i]);
             }
 
@@ -109,6 +196,7 @@ void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* ev
         }
         case WEBSOCKET_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "Websocket disconnected");
+            xEventGroupSetBits(wsEvents, WS_DISCONNECTED);
             break;
         case WEBSOCKET_EVENT_DATA:
             ESP_LOGI(TAG,
@@ -118,8 +206,8 @@ void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* ev
                      data->payload_offset, data->data_len);
             switch (data->op_code) {
                 case 0x1: // Text
-                        ctx->valid = false;
-                        break;
+                    handleControlMessage(data, ctx);
+                    break;
                 case 0x2: // BINARY
                     if (!data->payload_offset) {
                         // This stops the current animation on the current
@@ -151,6 +239,7 @@ void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* ev
                                     ctx->buffer.begin(), ctx->buffer.end()));
                         if (img->valid()) {
                             animationStart(std::move(img));
+                            xTaskNotifyGive(screenTimeoutTaskHandle);
                         }
                         ctx->valid = false;
                     }
@@ -184,6 +273,12 @@ void app_main(void)
         animationStart(std::move(nyan));
     }
 
+    if (xTaskCreate(screenTimeoutTask, "screen-timeout", 2048, nullptr, 5,
+                    &screenTimeoutTaskHandle) != pdPASS) {
+        ESP_LOGE(TAG, "Unable to create screen timeout task");
+        abort();
+    }
+
     gpio_pad_select_gpio(LED_BUILTIN);
     gpio_set_direction(LED_BUILTIN, GPIO_MODE_OUTPUT);
     gpio_set_level(LED_BUILTIN, 0);
@@ -193,8 +288,13 @@ void app_main(void)
 
     ESP_LOGI(TAG, "WiFi up");
 
-    // Note - Config::instance() depends on WiFi being initialized already for the RNG.
-    const auto uri = Config::instance().imageUri();
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t otaState;
+    if (esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+        otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+        ESP_LOGI(TAG, "Marked OTA image valid");
+    }
 
     RootPage root;
 
@@ -202,25 +302,39 @@ void app_main(void)
     httpServer->registerHandler("/", root);
 
     gpio_set_level(LED_BUILTIN, 1);
-    user_ctx *ctx = new user_ctx();
-    if (!ctx) {
-        ESP_LOGE(TAG, "Failed to allocate WS Context");
-    }
+    wsEvents = xEventGroupCreate();
+    ESP_ERROR_CHECK(wsEvents ? ESP_OK : ESP_ERR_NO_MEM);
 
-    esp_websocket_client_config_t wsCfg = {};
-    wsCfg.uri = uri.c_str();
-    wsCfg.user_context = ctx;
-    wsCfg.buffer_size = 0;
-
-    ESP_LOGI(TAG, "Websocket Connect %s", uri.c_str());
-    esp_websocket_client_handle_t client = esp_websocket_client_init(&wsCfg);
-    esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, wsEventHandler,
-                                  client);
-    esp_websocket_client_start(client);
-
-    // This method must not return!
+    // Re-discover after each failed or closed connection. A healthy connection
+    // is never interrupted merely because a development server appears.
     for (;;) {
-        vTaskDelay(10000 / portTICK_PERIOD_MS);
+        Gateway gateway = discoverGateway();
+        std::string uri = "ws://" + gateway.host + ":" +
+                          std::to_string(gateway.port) + "/ws?device=" +
+                          Config::instance().deviceUUID();
+
+        auto ctx = std::make_unique<user_ctx>();
+        ctx->gateway = gateway;
+        esp_websocket_client_config_t wsCfg = {};
+        wsCfg.uri = uri.c_str();
+        wsCfg.user_context = ctx.get();
+        wsCfg.buffer_size = 0;
+        wsCfg.disable_auto_reconnect = true;
+
+        ESP_LOGI(TAG, "Websocket connect %s", uri.c_str());
+        esp_websocket_client_handle_t client = esp_websocket_client_init(&wsCfg);
+        if (!client) {
+            ESP_LOGE(TAG, "Failed to initialize WebSocket client");
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        xEventGroupClearBits(wsEvents, WS_DISCONNECTED);
+        esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, wsEventHandler, client);
+        esp_websocket_client_start(client);
+        xEventGroupWaitBits(wsEvents, WS_DISCONNECTED, pdTRUE, pdFALSE, portMAX_DELAY);
+        esp_websocket_client_stop(client);
+        esp_websocket_client_destroy(client);
+        vTaskDelay(pdMS_TO_TICKS(3000));
     }
 }
 

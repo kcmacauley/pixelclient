@@ -1,5 +1,6 @@
 idf_component_register(SRCS "main.cc"
 			    "Animation.cc"
+			    "GatewayDiscovery.cc"
 			    "NetManager.cc"
                             "Config.cc"
                             "NvsFlash.cc"
