@@ -7,6 +7,7 @@
 //#include "esp_log.h"
 
 #include "Hub75Display.h"
+#include "Config.h"
 
 //const char TAG[] = "Anim";
 
@@ -23,6 +24,12 @@ static void
 animationTask(void*)
 {
     hub75DisplaySetup();
+    // The display mutex and DMA buffers are created by hub75DisplaySetup().
+    // Apply persisted settings only after setup has completed; app_main() can
+    // otherwise race this task during boot and call into an uninitialized
+    // display driver.
+    hub75DisplaySetBrightness(Config::instance().brightness());
+    hub75DisplaySetEnabled(Config::instance().displayEnabled());
     
     std::unique_ptr<Image> image;
     auto delay = portMAX_DELAY;

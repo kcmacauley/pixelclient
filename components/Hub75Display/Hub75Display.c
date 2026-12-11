@@ -190,9 +190,11 @@ getpixel(const uint8_t* pix, int x, int y)
            ((uint32_t)valToPwm(pix[idx + 1]) << 0);
 }
 
-int brightness = 16; // Change to set the global brightness of the display,
-                     // range 1-matrixWidth Warning when set too high: Do not
-                     // look into LEDs with remaining eye.
+static uint8_t brightness = 16; // range 1-matrixWidth
+static bool displayEnabled = true;
+static SemaphoreHandle_t displayMutex;
+static uint8_t lastFrame[matrixWidth * matrixHeight * 4];
+static const uint8_t blackFrame[matrixWidth * matrixHeight * 4] = {0};
 
 // TODO: find more efficient way of signaling the end of the buffer description
 // than adding two extra rows
@@ -230,6 +232,8 @@ frameStruct* bitplane;
 void
 hub75DisplaySetup()
 {
+	displayMutex = xSemaphoreCreateMutex();
+	assert(displayMutex);
     bitplane = (frameStruct*)heap_caps_malloc(sizeof(frameStruct) *
                                                   ESP32_NUM_FRAME_BUFFERS,
                                               MALLOC_CAP_DMA);
@@ -280,8 +284,8 @@ hub75DisplaySetup()
     i2s_parallel_setup(&I2S1, &cfg);
 }
 
-void
-hub75DisplayDraw(const uint8_t* pix)
+static void
+drawFrame(const uint8_t* pix)
 {
     static int backbuf_id = 0; // which buffer is the backbuffer, as in, which
                                // one is not active so we can write to it
@@ -374,4 +378,51 @@ hub75DisplayDraw(const uint8_t* pix)
     // Show our work!
     i2s_parallel_flip_to_buffer(&I2S1, backbuf_id);
     backbuf_id ^= 1;
+}
+
+void
+hub75DisplayDraw(const uint8_t* pix)
+{
+    xSemaphoreTake(displayMutex, portMAX_DELAY);
+    memcpy(lastFrame, pix, sizeof(lastFrame));
+    drawFrame(displayEnabled ? lastFrame : blackFrame);
+    xSemaphoreGive(displayMutex);
+}
+
+void
+hub75DisplaySetEnabled(bool enabled)
+{
+    xSemaphoreTake(displayMutex, portMAX_DELAY);
+    displayEnabled = enabled;
+    drawFrame(displayEnabled ? lastFrame : blackFrame);
+    xSemaphoreGive(displayMutex);
+}
+
+bool
+hub75DisplayIsEnabled()
+{
+    xSemaphoreTake(displayMutex, portMAX_DELAY);
+    bool enabled = displayEnabled;
+    xSemaphoreGive(displayMutex);
+    return enabled;
+}
+
+void
+hub75DisplaySetBrightness(uint8_t value)
+{
+    if (value < 1) value = 1;
+    if (value > matrixWidth) value = matrixWidth;
+    xSemaphoreTake(displayMutex, portMAX_DELAY);
+    brightness = value;
+    if (displayEnabled) drawFrame(lastFrame);
+    xSemaphoreGive(displayMutex);
+}
+
+uint8_t
+hub75DisplayGetBrightness()
+{
+    xSemaphoreTake(displayMutex, portMAX_DELAY);
+    uint8_t value = brightness;
+    xSemaphoreGive(displayMutex);
+    return value;
 }

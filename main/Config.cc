@@ -67,7 +67,36 @@ Config::Config()
         rv = flash.commit();
         ESP_ERROR_CHECK(rv);
     }
+
+    uint16_t value = 0;
+    if (flash.getU16("displayEnabled", value) == ESP_OK) {
+        displayEnabled_ = value != 0;
+    }
+    if (flash.getU16("brightness", value) == ESP_OK && value >= 1 && value <= 64) {
+        brightness_ = value;
+    }
     ESP_LOGI(TAG, "Device UUID: %s", deviceUUID_.c_str());
+}
+
+esp_err_t Config::setDisplayEnabled(bool enabled)
+{
+    if (displayEnabled_ == enabled) return ESP_OK;
+    NvsFlash flash("PixelMatrix", NVS_READWRITE);
+    esp_err_t rv = flash.setU16("displayEnabled", enabled ? 1 : 0);
+    if (rv == ESP_OK) rv = flash.commit();
+    if (rv == ESP_OK) displayEnabled_ = enabled;
+    return rv;
+}
+
+esp_err_t Config::setBrightness(uint8_t brightness)
+{
+    if (brightness < 1 || brightness > 64) return ESP_ERR_INVALID_ARG;
+    if (brightness_ == brightness) return ESP_OK;
+    NvsFlash flash("PixelMatrix", NVS_READWRITE);
+    esp_err_t rv = flash.setU16("brightness", brightness);
+    if (rv == ESP_OK) rv = flash.commit();
+    if (rv == ESP_OK) brightness_ = brightness;
+    return rv;
 }
 
 std::string 

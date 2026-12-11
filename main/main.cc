@@ -25,6 +25,7 @@
 #include "Config.h"
 #include "RootPage.h"
 #include "Display.h"
+#include "Hub75Display.h"
 #include "WebPImage.h"
 #include "NvsFlash.h"
 
@@ -143,11 +144,50 @@ void handleControlMessage(esp_websocket_event_data_t* data, user_ctx* ctx)
     }
     cJSON* cmd = cJSON_GetObjectItemCaseSensitive(message, "cmd");
     cJSON* path = cJSON_GetObjectItemCaseSensitive(message, "path");
-    bool valid = cJSON_IsString(cmd) && strcmp(cmd->valuestring, "ota") == 0 &&
-                 cJSON_IsString(path) &&
-                 strncmp(path->valuestring, "/firmware/", 10) == 0 &&
-                 strstr(path->valuestring, "://") == nullptr;
-    if (!valid) {
+    if (cJSON_IsString(cmd) && strcmp(cmd->valuestring, "display") == 0) {
+        cJSON* enabled = cJSON_GetObjectItemCaseSensitive(message, "enabled");
+        cJSON* brightness = cJSON_GetObjectItemCaseSensitive(message, "brightness");
+        bool hasEnabled = cJSON_IsBool(enabled);
+        bool hasBrightness = cJSON_IsNumber(brightness) &&
+                             brightness->valuedouble == brightness->valueint &&
+                             brightness->valueint >= 1 && brightness->valueint <= 64;
+        if ((!hasEnabled && !hasBrightness) ||
+            (enabled && !hasEnabled) || (brightness && !hasBrightness)) {
+            ESP_LOGW(TAG, "Ignoring invalid display command");
+            cJSON_Delete(message);
+            return;
+        }
+        if (hasBrightness) {
+            hub75DisplaySetBrightness(brightness->valueint);
+            if (Config::instance().setBrightness(brightness->valueint) != ESP_OK) {
+                ESP_LOGW(TAG, "Unable to persist display brightness");
+            }
+        }
+        if (hasEnabled) {
+            hub75DisplaySetEnabled(cJSON_IsTrue(enabled));
+            if (Config::instance().setDisplayEnabled(cJSON_IsTrue(enabled)) != ESP_OK) {
+                ESP_LOGW(TAG, "Unable to persist display state");
+            }
+        }
+        char ack[96];
+        snprintf(ack, sizeof(ack),
+                 "{\"ack\":\"display\",\"enabled\":%s,\"brightness\":%u}",
+                 hub75DisplayIsEnabled() ? "true" : "false",
+                 hub75DisplayGetBrightness());
+        esp_websocket_client_send_text(data->client, ack, strlen(ack),
+                                       pdMS_TO_TICKS(5000));
+        ESP_LOGI(TAG, "Display %s, brightness %u",
+                 hub75DisplayIsEnabled() ? "enabled" : "disabled",
+                 hub75DisplayGetBrightness());
+        cJSON_Delete(message);
+        return;
+    }
+
+    bool validOTA = cJSON_IsString(cmd) && strcmp(cmd->valuestring, "ota") == 0 &&
+                    cJSON_IsString(path) &&
+                    strncmp(path->valuestring, "/firmware/", 10) == 0 &&
+                    strstr(path->valuestring, "://") == nullptr;
+    if (!validOTA) {
         ESP_LOGW(TAG, "Ignoring unknown or invalid control command");
         cJSON_Delete(message);
         return;
@@ -187,9 +227,12 @@ void wsEventHandler(void *args, esp_event_base_t base, int32_t eventId, void* ev
             char json[512];
             snprintf(json, sizeof(json),
                 "{\"device\":\"esp32\",\"version\":\"%s\",\"sha256\":\"%s\","
-                "\"compiled\":\"%s %s\",\"free-heap\":%lu}",
+                "\"compiled\":\"%s %s\",\"free-heap\":%lu,"
+                "\"display-enabled\":%s,\"brightness\":%u}",
                 app->version, sha_hex, app->date, app->time,
-                (unsigned long)esp_get_free_heap_size());
+                (unsigned long)esp_get_free_heap_size(),
+                hub75DisplayIsEnabled() ? "true" : "false",
+                hub75DisplayGetBrightness());
 
             esp_websocket_client_send_text(data->client, json, strlen(json), pdMS_TO_TICKS(5000));
             break;
@@ -264,6 +307,10 @@ extern "C" {
 void app_main(void)
 {
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+    // Config and the animation task read persisted settings during startup.
+    // Initialize the NVS partition before either can construct Config;
+    // NetManager initializes NVS later, which is too late for this path.
+    NvsFlash::init();
 
     animationSetup();
 
@@ -272,7 +319,6 @@ void app_main(void)
     if (nyan->valid()) {
         animationStart(std::move(nyan));
     }
-
     if (xTaskCreate(screenTimeoutTask, "screen-timeout", 2048, nullptr, 5,
                     &screenTimeoutTaskHandle) != pdPASS) {
         ESP_LOGE(TAG, "Unable to create screen timeout task");
